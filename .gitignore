@@ -1,0 +1,12 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# 编排状态属于被交付的项目，不属于技能包（见 SKILL.md §10「可移植性」）
+.orchestrator/
+
+# 编辑器 / 系统
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
