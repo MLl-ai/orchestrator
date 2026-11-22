@@ -199,7 +199,7 @@
 | 字段 | 默认 | 作用 |
 |---|---|---|
 | `max_rounds` | 30 | 总派单次数上限 |
-| `max_retry_per_task` | 2 | 单任务派单次数上限 |
+| `max_retry_per_task` | 2 | 单任务派单次数上限；设 1 会没有任何重派机会，`validate` 要求在 `plan_review.nits` 写明理由才放行 |
 | `max_parallel` | 3 | 一次最多并行派几条 |
 
 并行只在任务之间**没有依赖**时可用，由 `next --all` 给出候选。`max_parallel` 存在的理由不是省钱，是**并发写文件会互相覆盖**：两个执行体的 `scope` 有交集时并行就是事故，所以并行派单前必须确认 `scope` 互斥。
@@ -238,8 +238,10 @@
 | `failed` | `dispatch` | `running` | 同上 |
 | `running` | `pass` | `passed` | 写入 `review`；若有 blocker 项未过则转 `failed` |
 | `running` | `fail` | `failed` 或 `blocked` | 写入 `review`；见 §8 两个升级条件 |
-| `pending` \| `failed` | `skip` | `skipped` | 用户明确取消 |
+| `pending` \| `failed` \| `blocked` | `skip` | `skipped` | 人工裁定跳过；**从 `blocked` 转出必须带 `--note`** 写清裁定人与去向（转人工/取消） |
 | 任意（除 `passed`） | `block` | `blocked` | 人工判定做不下去 |
+
+`blocked → skip` 是真实存在的路径：任务因环境能力缺失被判 `blocked`，用户裁定「这条转人工、本期不做」。写代码时 `skip` 只拒绝 `passed`，协议这里曾写「只允许 pending/failed」，两边不一致。以脚本为准，协议已对齐：允许 blocked→skip，但 note 必填，不能让阻塞事实无声消失。
 
 `judging` 是一个**可选**的中间态：执行体已返回、大脑正在跑 check 并等评审体时，可以停留在 `running`，也可以显式转 `judging` 方便观察。`pass`/`fail` 都接受从 `running` 或 `judging` 进入。
 
@@ -273,10 +275,15 @@
 
 | 规则 | 不满足时 |
 |---|---|
-| `criteria` 条数 == `judge` 项数 | 打印警告；以验收项实际结果为准 |
+| `record pass/fail` 且任务有 `check` 项，必须给 `--checks` | **拒绝记账**（exit 2）。漏传会让 check 项停在缺省 false，把 pass 静默记成 fail |
+| `--checks` 的每条 `no` 必须对应本任务的 `check` 项 | **拒绝记账**，列出对不上的编号 |
+| `criteria.no` 集合 == `judge` 项 `no` 集合，条数相等 | **拒绝记账**（exit 2）。编号写错原本只警告、实际静默判 fail，代价太大 |
+| 评审 JSON 的 `task` 字段（若写）必须等于本次 `--task` | 拒绝记账 |
 | 判 `pass: true` 必须带非空 `evidence` | 该条自动改判 `false` |
 | `verdict` 与命令行的 `--event` 不一致 | 以事件为准，打印警告 |
 | `verdict: fail` 时 `failures` 与 `unverifiable` 至少一个非空 | 评审作废，重派 |
+
+派评审体时，prompt 里必须逐条列出 judge 项的 `no` 与原文，要求 `criteria.no` 只能填这些编号。试跑中 T2 发生过把 `criteria.no` 从 1 写成 2、任务被静默判 fail 的事故，这些硬校验就是为此加的。
 
 `blocker_failed` 由脚本算，不由评审填——评审只负责每条对不对，哪条算阻塞是协议的事。
 

@@ -135,6 +135,14 @@ def validate_plan(plan):
     for key, dflt in (("max_rounds", 30), ("max_retry_per_task", 2), ("max_parallel", 3)):
         if not isinstance(budget.get(key), int) or budget[key] < 1:
             errs.append("budget.%s 必须是正整数" % key)
+    # max_retry=1 意味着任何一次 fail 立刻 blocked，没有重派机会。
+    # 默认 2 是合理值；显式设 1 必须在 plan_review.nits 里写明理由，否则拒绝派单。
+    retry = budget.get("max_retry_per_task")
+    if retry == 1:
+        nits = " ".join(str(x) for x in (plan.get("plan_review") or {}).get("nits") or [])
+        if "max_retry" not in nits and "重试" not in nits and "预算" not in nits:
+            errs.append("budget.max_retry_per_task=1 没有重派机会（默认 2）。"
+                        "要么改回 2，要么在 plan_review.nits 里写明为何刻意用 1")
     if not isinstance(budget.get("rounds_used"), int):
         errs.append("budget.rounds_used 必须存在且为整数")
 
@@ -299,9 +307,33 @@ def do_record(plan, path, task_id, event, review, checks, note):
             die("%s 当前是 %s，不能记 %s" % (task_id, task["status"], event))
         if review is None:
             die("记 %s 必须带 --review <评审 JSON>" % event)
+
+        # check 项必须显式取证：漏传 --checks 时 check 项的 pass 留在缺省 False，
+        # 会把本来该 pass 的任务静默记成 fail。宁可拒绝记账，也不写错状态。
+        need_checks = [i for i in task["acceptance"] if i["type"] == "check"]
+        if need_checks and not checks:
+            die("%s 有 %d 条 check 验收项，记 %s 必须传 --checks <取证 JSON>，"
+                "否则 check 项按未通过处理、会把任务记错。缺证据就按协议判 fail 并如实写 failures。"
+                % (task_id, len(need_checks), event))
+        bad_checks = apply_checks(task, checks)
+        if bad_checks:
+            die("%s 的 --checks 与验收项对不上：%s" % (task_id, "；".join(bad_checks)))
+
+        # 评审编号是判读的唯一锚点：写错 no 时 i_pass 查不到 criteria，
+        # 原本只会打印警告却把任务静默判 fail。编号不匹配一律拒绝记账。
+        judge_items = [i for i in task["acceptance"] if i["type"] == "judge"]
+        want_nos = [i["no"] for i in judge_items]
+        crit = review.get("criteria") or []
+        got_nos = [c.get("no") for c in crit if isinstance(c, dict)]
+        if len(crit) != len(judge_items) or sorted(got_nos, key=str) != sorted(want_nos, key=str):
+            die("%s 评审编号与 judge 验收项不匹配：任务期望 %s，评审给了 %s。"
+                "派评审体时必须在 prompt 里逐条列出 judge 项的 no，且 criteria.no 只能填这些编号。"
+                % (task_id, want_nos, got_nos))
+        if str(review.get("task") or "") not in ("", task_id):
+            die("%s 评审 JSON 的 task 字段是 %r，与本次记账任务不符"
+                % (task_id, review.get("task")))
+
         prev_failures = set((task.get("review") or {}).get("failures") or [])
-        for msg in apply_checks(task, checks):
-            print("警告：" + msg)
 
         verdict = "pass" if event == "pass" else "fail"
         if review.get("verdict") not in (None, verdict):
@@ -351,10 +383,15 @@ def do_record(plan, path, task_id, event, review, checks, note):
     elif event == "skip":
         if task["status"] == "passed":
             die("%s 已通过，不能 skip" % task_id)
+        # blocked → skip 是合法路径：人工裁定「这条做不了/转人工」后转 skipped。
+        # 协议 §5 与 SKILL.md §11 已同步写明；必须带 note 记录是谁的裁定、为什么。
+        if task["status"] == "blocked" and not note:
+            die("把已阻塞的 %s 转 skip 必须带 --note，写清人工裁定与去向（转人工/取消），"
+                "否则 blocked 的事实会无声消失" % task_id)
         task["status"] = "skipped"
         if note:
             task["notes"] = note
-        add_log(plan, task_id, "skip", note)
+        add_log(plan, task_id, "skip", note or "人工裁定跳过")
 
     else:
         die("未知事件 %r" % event)
